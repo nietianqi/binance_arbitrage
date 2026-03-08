@@ -1,0 +1,18 @@
+# HTTP 客户端
+requests>=2.32.0
+
+# 配置管理（从 .env 加载，类型安全）
+pydantic>=2.12.0
+pydantic-settings>=2.0.0
+python-dotenv>=1.2.0
+
+# 日志
+loguru>=0.7.0
+
+# 数据处理
+pandas>=2.2.0
+numpy>=1.26.0
+
+# 测试
+pytest>=8.0.0
+pytest-mock>=3.14.0
