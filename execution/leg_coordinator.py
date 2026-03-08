@@ -1,5 +1,4 @@
 from datetime import datetime, timezone
-from typing import Optional
 
 from loguru import logger
 
@@ -87,6 +86,8 @@ class LegCoordinator:
                 symbol, futures_order["orderId"], MarketType.FUTURES
             )
             position.futures_qty = self._om.get_filled_qty(futures_fill)
+            if position.futures_qty <= 0:
+                raise RuntimeError("合约腿成交数量为 0")
             position.futures_entry_price = self._om.get_avg_price(futures_fill) or futures_price
             position.futures_order_id = futures_order["orderId"]
             logger.info(
@@ -104,6 +105,8 @@ class LegCoordinator:
                 symbol, spot_order["orderId"], MarketType.SPOT
             )
             position.spot_qty = self._om.get_filled_qty(spot_fill)
+            if position.spot_qty <= 0:
+                raise RuntimeError("现货腿成交数量为 0")
             position.spot_entry_price = self._om.get_avg_price(spot_fill) or spot_price
             position.spot_order_id = spot_order["orderId"]
             logger.info(
@@ -111,8 +114,11 @@ class LegCoordinator:
             )
         except Exception as e:
             logger.error(f"[{symbol}] 现货买入失败: {e}，启动应急解仓合约腿")
-            self._emergency_close_futures(symbol, position.futures_qty)
-            position.futures_qty = 0.0
+            emergency_closed = self._emergency_close_futures(symbol, position.futures_qty)
+            if emergency_closed:
+                position.futures_qty = 0.0
+            else:
+                self._em.check_and_alert(position)
             position.state = StrategyState.HALTED
             return position
 
@@ -133,17 +139,21 @@ class LegCoordinator:
         self,
         position: ArbitragePosition,
         exit_reason: str = "normal",
-    ) -> dict[str, float]:
+    ) -> dict[str, float | bool]:
         """
         同步平仓：先卖出现货，再平合约空头。
 
-        返回 {"spot_exit_price": float, "futures_exit_price": float}
+        返回 {"spot_exit_price": float, "futures_exit_price": float, "fully_closed": bool}
         """
         symbol = position.symbol
         position.state = StrategyState.EXITING
         logger.info(f"[{symbol}] 开始平仓，原因: {exit_reason}")
 
-        result = {"spot_exit_price": 0.0, "futures_exit_price": 0.0}
+        result: dict[str, float | bool] = {
+            "spot_exit_price": 0.0,
+            "futures_exit_price": 0.0,
+            "fully_closed": False,
+        }
 
         # 第一腿：卖出现货
         if position.spot_qty > 0:
@@ -179,9 +189,12 @@ class LegCoordinator:
 
         if position.spot_qty == 0 and position.futures_qty == 0:
             position.state = StrategyState.IDLE
+            result["fully_closed"] = True
             self._em.reset_alerts(symbol)
             logger.info(f"✅ [{symbol}] 套利仓位已完全平仓")
         else:
+            position.state = StrategyState.HALTED
+            self._em.check_and_alert(position)
             logger.warning(f"⚠️ [{symbol}] 平仓不完整，请手动检查")
 
         return result
@@ -190,14 +203,18 @@ class LegCoordinator:
     # 应急处理
     # ------------------------------------------------------------------ #
 
-    def _emergency_close_futures(self, symbol: str, qty: float) -> None:
+    def _emergency_close_futures(self, symbol: str, qty: float) -> bool:
         """应急平掉合约空头（当现货腿失败时）。"""
+        if qty <= 0:
+            return True
         try:
             logger.warning(f"[{symbol}] 应急平合约空头: {qty}")
             order = self._om.place_futures_close_short(symbol, qty)
             self._om.wait_for_fill(symbol, order["orderId"], MarketType.FUTURES)
             logger.info(f"[{symbol}] 应急合约平仓完成")
+            return True
         except Exception as e:
             logger.critical(
                 f"[{symbol}] 应急合约平仓失败！请立即手动处理: {e}"
             )
+            return False

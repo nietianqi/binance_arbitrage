@@ -1,5 +1,4 @@
 import time
-from typing import Optional
 
 from loguru import logger
 
@@ -23,38 +22,45 @@ class OrderManager:
         self._spot = spot_client
         self._futures = futures_client
         self._dry_run = dry_run
+        self._dry_run_orders: dict[int, dict] = {}
 
     def place_spot_buy(self, symbol: str, quantity: float) -> dict:
         """现货市价买入。"""
-        return self._spot.place_market_order(
+        order = self._spot.place_market_order(
             symbol=symbol,
             side=OrderSide.BUY,
             quantity=quantity,
             dry_run=self._dry_run,
         )
+        self._register_dry_run_order(order)
+        return order
 
     def place_spot_sell(self, symbol: str, quantity: float) -> dict:
         """现货市价卖出。"""
-        return self._spot.place_market_order(
+        order = self._spot.place_market_order(
             symbol=symbol,
             side=OrderSide.SELL,
             quantity=quantity,
             dry_run=self._dry_run,
         )
+        self._register_dry_run_order(order)
+        return order
 
     def place_futures_short(self, symbol: str, quantity: float) -> dict:
         """合约市价开空（SELL + SHORT 方向）。"""
-        return self._futures.place_market_order(
+        order = self._futures.place_market_order(
             symbol=symbol,
             side=OrderSide.SELL,
             quantity=quantity,
             position_side=PositionSide.SHORT,
             dry_run=self._dry_run,
         )
+        self._register_dry_run_order(order)
+        return order
 
     def place_futures_close_short(self, symbol: str, quantity: float) -> dict:
         """合约市价平空（BUY + SHORT 方向，reduce only）。"""
-        return self._futures.place_market_order(
+        order = self._futures.place_market_order(
             symbol=symbol,
             side=OrderSide.BUY,
             quantity=quantity,
@@ -62,6 +68,8 @@ class OrderManager:
             reduce_only=True,
             dry_run=self._dry_run,
         )
+        self._register_dry_run_order(order)
+        return order
 
     def cancel_spot_order(self, symbol: str, order_id: int) -> dict:
         """撤销现货订单。"""
@@ -86,7 +94,14 @@ class OrderManager:
         超时后抛出 TimeoutError。
         """
         if self._dry_run:
-            return {"status": "FILLED", "orderId": order_id, "dryRun": True}
+            order = dict(self._dry_run_orders.get(order_id, {}))
+            order.setdefault("orderId", order_id)
+            order.setdefault("status", "FILLED")
+            executed_qty = order.get("executedQty", order.get("origQty", order.get("quantity", "0")))
+            order.setdefault("executedQty", executed_qty)
+            order.setdefault("avgPrice", order.get("price", "0"))
+            order["dryRun"] = True
+            return order
 
         start = time.monotonic()
         while time.monotonic() - start < timeout_sec:
@@ -120,12 +135,25 @@ class OrderManager:
 
     def get_filled_qty(self, order: dict) -> float:
         """从订单响应中提取已成交数量。"""
-        if self._dry_run:
-            return float(order.get("quantity", 0))
-        return float(order.get("executedQty", 0))
+        return float(order.get("executedQty", order.get("origQty", order.get("quantity", 0))))
 
     def get_avg_price(self, order: dict) -> float:
         """从订单响应中提取成交均价。"""
-        if self._dry_run:
-            return 0.0
-        return float(order.get("avgPrice", order.get("price", 0)))
+        avg_price = float(order.get("avgPrice", 0) or 0)
+        if avg_price > 0:
+            return avg_price
+
+        executed_qty = self.get_filled_qty(order)
+        quote_qty = float(order.get("cummulativeQuoteQty", 0) or 0)
+        if executed_qty > 0 and quote_qty > 0:
+            return quote_qty / executed_qty
+
+        return float(order.get("price", 0) or 0)
+
+    def _register_dry_run_order(self, order: dict) -> None:
+        if not self._dry_run:
+            return
+        order_id = order.get("orderId")
+        if order_id is None:
+            return
+        self._dry_run_orders[int(order_id)] = order

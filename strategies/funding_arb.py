@@ -1,5 +1,3 @@
-from typing import Optional
-
 from loguru import logger
 
 from config.settings import Settings
@@ -53,12 +51,25 @@ class FundingRateArbitrage(BaseStrategy):
 
         existing = self._positions.get(symbol)
 
-        # 已有活跃仓位：检查是否需要退出
-        if existing and existing.is_active:
-            if self._should_exit(snapshot, existing, sym_cfg):
-                self._do_exit(symbol, existing, snapshot)
-                return "exit"
-            return "hold"
+        if existing:
+            # 已有活跃仓位：检查是否需要退出
+            if existing.is_active:
+                if self._should_exit(snapshot, existing, sym_cfg):
+                    closed = self._do_exit(symbol, existing, exit_reason="strategy")
+                    return "exit" if closed else "hold"
+                return "hold"
+
+            # 非活跃但仍有残留仓位：优先尝试收敛风险，不允许开新仓
+            if existing.spot_qty > 0 or existing.futures_qty > 0:
+                logger.warning(
+                    f"[{symbol}] 存在未收敛仓位(state={existing.state})，先执行风险回收平仓"
+                )
+                closed = self._do_exit(symbol, existing, exit_reason="recovery", record_trade=False)
+                return "exit" if closed else "hold"
+
+            # 无暴露残留记录，清理后继续正常流程
+            logger.warning(f"[{symbol}] 检测到无暴露的残留仓位记录，已自动清理")
+            self._positions.pop(symbol, None)
 
         # 无仓位：检查是否满足入场条件
         if not self._should_enter(snapshot, sym_cfg):
@@ -90,7 +101,11 @@ class FundingRateArbitrage(BaseStrategy):
         return "enter"
 
     def get_open_positions(self) -> list[ArbitragePosition]:
-        return [p for p in self._positions.values() if p.is_active]
+        return [
+            p
+            for p in self._positions.values()
+            if p.is_active or p.spot_qty > 0 or p.futures_qty > 0
+        ]
 
     # ------------------------------------------------------------------ #
     # 入场判断
@@ -185,10 +200,24 @@ class FundingRateArbitrage(BaseStrategy):
                 futures_price=snapshot.price.futures_bid,  # 卖出时用买一价
                 funding_rate=snapshot.funding.funding_rate,
             )
-            self._positions[symbol] = position
 
             if self._journal and position.is_active:
-                self._journal.record_position_open(position)
+                position.db_id = self._journal.record_position_open(position)
+
+            if position.is_active or position.spot_qty > 0 or position.futures_qty > 0:
+                self._positions[symbol] = position
+            else:
+                self._positions.pop(symbol, None)
+
+            if position.is_active:
+                logger.info(f"[{symbol}] 开仓状态=ACTIVE，仓位已纳入策略管理")
+            elif position.spot_qty > 0 or position.futures_qty > 0:
+                logger.error(
+                    f"[{symbol}] 开仓流程异常结束(state={position.state})，"
+                    "但存在残留仓位，已保留并在后续循环优先回收"
+                )
+            else:
+                logger.warning(f"[{symbol}] 开仓未完成且无残留仓位，本次不持仓")
 
         except Exception as e:
             logger.error(f"[{symbol}] 开仓执行失败: {e}")
@@ -197,41 +226,61 @@ class FundingRateArbitrage(BaseStrategy):
         self,
         symbol: str,
         position: ArbitragePosition,
-        snapshot: MarketSnapshot,
-    ) -> None:
+        exit_reason: str,
+        record_trade: bool = True,
+    ) -> bool:
         try:
-            exit_prices = self._lc.close_arb_position(position, exit_reason="strategy")
+            was_active = position.is_active
+            spot_qty_before = position.spot_qty
+            futures_qty_before = position.futures_qty
+            exit_prices = self._lc.close_arb_position(position, exit_reason=exit_reason)
+
+            fully_closed = bool(exit_prices.get("fully_closed", False))
+            if not fully_closed:
+                logger.error(
+                    f"[{symbol}] 平仓未完成，仓位仍保留待后续处理 "
+                    f"(spot={position.spot_qty}, futures={position.futures_qty})"
+                )
+                return False
 
             # 计算基差 PnL
-            spot_exit = exit_prices["spot_exit_price"]
-            futures_exit = exit_prices["futures_exit_price"]
-            if spot_exit > 0 and futures_exit > 0:
-                spot_pnl = (spot_exit - position.spot_entry_price) * position.spot_qty
+            spot_exit = float(exit_prices.get("spot_exit_price", 0.0))
+            futures_exit = float(exit_prices.get("futures_exit_price", 0.0))
+            if was_active and spot_exit > 0 and futures_exit > 0:
+                spot_pnl = (spot_exit - position.spot_entry_price) * spot_qty_before
                 futures_pnl = (
                     position.futures_entry_price - futures_exit
-                ) * position.futures_qty
+                ) * futures_qty_before
                 position.realized_basis_pnl = spot_pnl + futures_pnl
 
             total_pnl = position.total_pnl
-            self._rm.record_trade_result(total_pnl)
+            if was_active and record_trade:
+                self._rm.record_trade_result(total_pnl)
 
-            if self._journal:
+            if self._journal and was_active:
                 self._journal.record_position_close(
                     position_id=position.db_id,
                     exit_price_spot=spot_exit,
                     exit_price_futures=futures_exit,
-                    exit_reason="strategy",
+                    exit_reason=exit_reason,
                     total_pnl=total_pnl,
+                    realized_funding_pnl=position.realized_funding_pnl,
+                    realized_basis_pnl=position.realized_basis_pnl,
                 )
 
-            logger.info(
-                f"[{symbol}] 套利平仓完成 | "
-                f"基差PnL={position.realized_basis_pnl:.2f}USDT "
-                f"资金PnL={position.realized_funding_pnl:.2f}USDT "
-                f"合计={total_pnl:.2f}USDT"
-            )
+            if was_active:
+                logger.info(
+                    f"[{symbol}] 套利平仓完成 | "
+                    f"基差PnL={position.realized_basis_pnl:.2f}USDT "
+                    f"资金PnL={position.realized_funding_pnl:.2f}USDT "
+                    f"合计={total_pnl:.2f}USDT"
+                )
+            else:
+                logger.info(f"[{symbol}] 风险回收平仓完成，残留仓位已清理")
 
-            del self._positions[symbol]
+            self._positions.pop(symbol, None)
+            return True
 
         except Exception as e:
             logger.error(f"[{symbol}] 平仓执行失败: {e}")
+            return False

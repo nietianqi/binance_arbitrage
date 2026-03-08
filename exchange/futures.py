@@ -1,3 +1,5 @@
+import itertools
+import time
 from typing import Optional
 from loguru import logger
 
@@ -12,6 +14,7 @@ class FuturesClient:
 
     def __init__(self, client: BinanceClient):
         self._c = client
+        self._dry_run_order_seq = itertools.count(start=int(time.time() * 1000))
 
     # ------------------------------------------------------------------ #
     # 行情数据（公开接口）
@@ -162,7 +165,7 @@ class FuturesClient:
         """
         下合约市价单。
         reduce_only=True 用于平仓单（不开新仓）。
-        dry_run=True 只校验参数，不实际成交。
+        dry_run=True 返回本地模拟成交订单，不请求交易所。
         """
         params = {
             "symbol": symbol,
@@ -181,8 +184,23 @@ class FuturesClient:
             f"positionSide={position_side.value} reduceOnly={reduce_only}"
         )
         if dry_run:
-            return {"dryRun": True, "symbol": symbol, "side": side.value,
-                    "quantity": quantity}
+            order_id = next(self._dry_run_order_seq)
+            return {
+                "symbol": symbol,
+                "orderId": order_id,
+                "clientOrderId": f"dry-run-{order_id}",
+                "transactTime": int(time.time() * 1000),
+                "status": "FILLED",
+                "type": OrderType.MARKET.value,
+                "side": side.value,
+                "positionSide": position_side.value,
+                "reduceOnly": reduce_only,
+                "origQty": f"{float(quantity):.8f}",
+                "executedQty": f"{float(quantity):.8f}",
+                "avgPrice": "0.00000000",
+                "price": "0.00000000",
+                "dryRun": True,
+            }
         return self._c.post(self._c.futures_base, endpoint, params=params, weight=1)
 
     def cancel_order(self, symbol: str, order_id: int) -> dict:

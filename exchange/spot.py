@@ -1,3 +1,5 @@
+import itertools
+import time
 from typing import Optional
 from loguru import logger
 
@@ -13,6 +15,8 @@ class SpotClient:
 
     def __init__(self, client: BinanceClient):
         self._c = client
+        # 干跑模式下生成本地订单 ID，避免后续流程依赖真实交易所返回。
+        self._dry_run_order_seq = itertools.count(start=int(time.time() * 1000))
 
     # ------------------------------------------------------------------ #
     # 行情数据（公开接口）
@@ -98,7 +102,7 @@ class SpotClient:
     ) -> dict:
         """
         下市价单。
-        dry_run=True 时走 /api/v3/order/test（不实际成交）。
+        dry_run=True 时返回本地模拟成交订单（不请求交易所）。
         """
         params = {
             "symbol": symbol,
@@ -111,6 +115,13 @@ class SpotClient:
             f"{'[DRY-RUN] ' if dry_run else ''}现货市价单: "
             f"{side.value} {quantity} {symbol}"
         )
+        if dry_run:
+            return self._build_dry_run_order(
+                symbol=symbol,
+                side=side,
+                quantity=quantity,
+                order_type=OrderType.MARKET.value,
+            )
         return self._c.post(self._c.spot_base, endpoint, params=params, weight=1)
 
     def place_limit_order(
@@ -122,7 +133,7 @@ class SpotClient:
         time_in_force: str = "GTC",
         dry_run: bool = False,
     ) -> dict:
-        """下限价单。"""
+        """下限价单；dry_run=True 时返回本地模拟订单。"""
         params = {
             "symbol": symbol,
             "side": side.value,
@@ -136,6 +147,15 @@ class SpotClient:
             f"{'[DRY-RUN] ' if dry_run else ''}现货限价单: "
             f"{side.value} {quantity} {symbol} @ {price}"
         )
+        if dry_run:
+            return self._build_dry_run_order(
+                symbol=symbol,
+                side=side,
+                quantity=quantity,
+                order_type=OrderType.LIMIT.value,
+                price=price,
+                time_in_force=time_in_force,
+            )
         return self._c.post(self._c.spot_base, endpoint, params=params, weight=1)
 
     def cancel_order(self, symbol: str, order_id: int) -> dict:
@@ -169,3 +189,30 @@ class SpotClient:
             signed=True,
             weight=6,
         )
+
+    def _build_dry_run_order(
+        self,
+        symbol: str,
+        side: OrderSide,
+        quantity: float,
+        order_type: str,
+        price: Optional[float] = None,
+        time_in_force: str = "GTC",
+    ) -> dict:
+        order_id = next(self._dry_run_order_seq)
+        order_price = 0.0 if price is None else float(price)
+        return {
+            "symbol": symbol,
+            "orderId": order_id,
+            "clientOrderId": f"dry-run-{order_id}",
+            "transactTime": int(time.time() * 1000),
+            "price": f"{order_price:.8f}",
+            "origQty": f"{float(quantity):.8f}",
+            "executedQty": f"{float(quantity):.8f}",
+            "cummulativeQuoteQty": "0.00000000",
+            "status": "FILLED",
+            "timeInForce": time_in_force,
+            "type": order_type,
+            "side": side.value,
+            "dryRun": True,
+        }
